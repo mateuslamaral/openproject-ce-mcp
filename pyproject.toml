@@ -28,7 +28,9 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.27,<1",
-  "mcp>=1.13,<2",
+  # >=1.23.0: DNS-rebinding / Host-header protection is OFF by default below this
+  # (CVE-2025-66416, GHSA-9h52-p55h-vw2f). Required for the hosted HTTP transport.
+  "mcp>=1.23,<2",
 ]
 
 [project.optional-dependencies]

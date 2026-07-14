@@ -11,10 +11,16 @@ from dataclasses import dataclass
 
 from mcp.server.fastmcp import FastMCP
 
-from . import __version__
+from . import __version__, hosted
 from .client import OpenProjectClient
 from .config import Settings, configure_logging, legacy_env_warnings
 from .tools import register_tools
+
+# Placeholder token used to construct Settings in hosted HTTP mode, where there is
+# no baked token. It is NEVER used to reach OpenProject — every tool call replaces
+# it with the caller's own token (see hosted.request_client). A recognizable value
+# so it is obvious in logs if it ever leaked into a request path.
+_HOSTED_PLACEHOLDER_TOKEN = "hosted-per-request-no-baked-token"
 
 # Server instructions surfaced to the connecting agent in the MCP `initialize`
 # response. This is the canonical, spec-standard channel (optional since protocol
@@ -126,13 +132,27 @@ def _build_instructions(settings: Settings) -> str:
 @dataclass(slots=True)
 class AppContext:
     settings: Settings
-    client: OpenProjectClient
+    # None only in hosted HTTP mode, where each request builds its own client.
+    client: OpenProjectClient | None
 
 
-def create_app(settings: Settings) -> FastMCP:
+def create_app(
+    settings: Settings,
+    *,
+    hosted_http: bool = False,
+    host: str | None = None,
+    port: int | None = None,
+) -> FastMCP:
     @asynccontextmanager
     async def app_lifespan(_: FastMCP) -> AsyncIterator[AppContext]:
         configure_logging(settings.log_level)
+        if hosted_http:
+            # Hosted HTTP: NO baked/shared client. Each tool call builds its own
+            # per-request client from the caller's token (hosted.request_client),
+            # so there is nothing shared to leak across users. The `settings` here
+            # carry a placeholder token that is never used to reach OpenProject.
+            yield AppContext(settings=settings, client=None)
+            return
         client = OpenProjectClient(settings)
         await client.initialize()
         try:
@@ -143,18 +163,25 @@ def create_app(settings: Settings) -> FastMCP:
     # The feature-flag fetch must happen before FastMCP construction: `instructions`
     # is passed to the constructor and injected into the initialize response, while
     # `app_lifespan` only runs later on client connect — too late to shape it.
-    instructions = _build_instructions(settings)
+    # In hosted mode there is no baked token to fetch with (it is per-request), so
+    # skip the live probe and use the static guidance — also avoids a pointless
+    # startup network call / retry-backoff before binding.
+    instructions = CE_INSTRUCTIONS if hosted_http else _build_instructions(settings)
 
     # log_level MUST be passed here: FastMCP.__init__ runs configure_logging() with
     # its own default (INFO) and installs a stderr handler, so omitting it lets the
     # SDK win the race and our OPENPROJECT_LOG_LEVEL never takes effect (OPM-62).
-    mcp = FastMCP(
-        "OpenProject CE MCP",
+    fastmcp_kwargs: dict = dict(
         instructions=instructions,
         json_response=True,
         lifespan=app_lifespan,
         log_level=settings.log_level,
     )
+    if host is not None:
+        fastmcp_kwargs["host"] = host
+    if port is not None:
+        fastmcp_kwargs["port"] = port
+    mcp = FastMCP("OpenProject CE MCP", **fastmcp_kwargs)
     # serverInfo.version (MCP MUST): FastMCP has no `version` constructor kwarg, so
     # set it on the low-level server. Without this the handshake reports the SDK's
     # own version instead of ours. Read at `initialize`, so setting it here is early
@@ -182,6 +209,45 @@ def _run_server() -> None:
     create_app(settings).run(transport="stdio")
 
 
+def _run_http_server() -> None:
+    """Hosted Streamable-HTTP entry: per-user token per request, NO baked token.
+
+    Fail-closed guards (plan-hosted-mcp.md gate 2):
+      - refuse to start if OPENPROJECT_API_TOKEN is set (no shared identity);
+      - refuse to start if admin write is enabled without an explicit reviewed
+        HOSTED_ADMIN_TIER=1 (destructive tools have no server-side human gate).
+    """
+    env = os.environ
+
+    if (env.get("OPENPROJECT_API_TOKEN") or "").strip():
+        sys.exit(
+            "[FATAL] OPENPROJECT_API_TOKEN must NOT be set in hosted HTTP mode — each "
+            "request carries the caller's own token. Unset it and restart (fail-closed)."
+        )
+    for warning in legacy_env_warnings(env):
+        print(f"[WARN] {warning}", file=sys.stderr)
+
+    # Placeholder token satisfies Settings construction; per-request clients replace it.
+    settings = Settings.from_env({**env, "OPENPROJECT_API_TOKEN": _HOSTED_PLACEHOLDER_TOKEN})
+
+    if getattr(settings, "enable_admin_write", False) and (env.get("HOSTED_ADMIN_TIER") or "").strip() != "1":
+        sys.exit(
+            "[FATAL] admin write is enabled but this is the shared hosted endpoint "
+            "with no per-user human gate — refusing to start. Disable admin write for "
+            "the hosted tier, or set HOSTED_ADMIN_TIER=1 (reviewed decision only)."
+        )
+
+    hosted.HOSTED_HTTP = True
+    host = env.get("OPENPROJECT_HTTP_HOST", "127.0.0.1")
+    port = int((env.get("OPENPROJECT_HTTP_PORT") or "8080").strip())
+    print(
+        f"[INFO] hosted OpenProject MCP (streamable-http) on {host}:{port} — per-request "
+        f"per-user token; baked token absent; admin_write={getattr(settings, 'enable_admin_write', False)}",
+        file=sys.stderr,
+    )
+    create_app(settings, hosted_http=True, host=host, port=port).run(transport="streamable-http")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="openproject-ce-mcp",
@@ -203,6 +269,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "doctor",
         help="Diagnose MCP setup and connectivity issues.",
+    )
+    sub.add_parser(
+        "serve-http",
+        help="Run the hosted Streamable-HTTP server (per-user OpenProject token per request).",
     )
     return parser
 
@@ -238,6 +308,10 @@ def main() -> None:
 
     if arg not in _cli_tokens(parser):
         _run_server()
+        return
+
+    if arg == "serve-http":
+        _run_http_server()
         return
 
     if arg == "configure":

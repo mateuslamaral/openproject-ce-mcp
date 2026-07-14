@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from mcp.server.fastmcp import Context, FastMCP
 
+from . import hosted
 from .client import (
     BATCH_READ_MAX_IDS,
     CLEAR,
@@ -424,11 +425,29 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
     # operator opted into hiding.
     hide_active = bool(settings.hidden_fields)
 
-    def tool(fn):
-        if not (_returns_trimmable(fn) or (hide_active and _returns_dataclass(fn))):
-            return mcp.tool()(_categorize_tool_errors(fn))
+    def _hosted_wrap(fn):
+        # Hosted HTTP only: build+install a per-request client from THIS request's
+        # Authorization header before the tool runs, and close it after. The
+        # ContextVar makes it invisible to concurrent requests (no cross-user leak).
+        # functools.wraps preserves fn's signature so FastMCP's tool schema is
+        # unchanged. Token-extraction failure raises AuthenticationError (fail
+        # closed) and is categorized by the outer _categorize_tool_errors wrapper.
+        @functools.wraps(fn)
+        async def hosted_fn(*args, **kwargs):
+            ctx = kwargs.get("ctx")
+            if ctx is None:
+                ctx = next((a for a in args if isinstance(a, Context)), None)
+            async with hosted.request_client(ctx, settings):
+                return await fn(*args, **kwargs)
 
-        wrapped = _categorize_tool_errors(fn)
+        return hosted_fn
+
+    def tool(fn):
+        inner = _hosted_wrap(fn) if hosted.HOSTED_HTTP else fn
+        if not (_returns_trimmable(fn) or (hide_active and _returns_dataclass(fn))):
+            return mcp.tool()(_categorize_tool_errors(inner))
+
+        wrapped = _categorize_tool_errors(inner)
 
         @functools.wraps(wrapped)
         async def trimming(*args, **kwargs):
@@ -3245,6 +3264,11 @@ async def update_relation(
 
 
 def _client_from_context(ctx: Context) -> OpenProjectClient:
+    if hosted.HOSTED_HTTP:
+        # Hosted HTTP: act as the caller. The per-request client was installed by
+        # the register_tools wrapper from THIS request's Authorization header; fail
+        # closed if it is absent. Never fall back to a shared/lifespan identity.
+        return hosted.current_client()
     app_context = cast(Any, ctx.request_context.lifespan_context)
     return app_context.client
 

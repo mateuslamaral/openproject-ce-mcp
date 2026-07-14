@@ -394,6 +394,14 @@ def enabled_tool_names(settings: Settings) -> tuple[str, ...]:
     if settings.write_enabled("work_package") and settings.attachment_root:
         include(ATTACHMENT_UPLOAD_TOOLS)
 
+    # Fork addition (Transcend): withhold explicitly denylisted tools AFTER scope
+    # selection. Write-enable is per resource GROUP, so this is the only way to keep
+    # single create/update/comment while dropping the batch/delete tools that share
+    # the work_package write flag. Empty denylist → no-op (upstream behaviour).
+    if settings.tool_denylist:
+        deny = frozenset(settings.tool_denylist)
+        return tuple(name for name in enabled if name not in deny)
+
     return tuple(enabled)
 
 

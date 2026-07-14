@@ -224,6 +224,11 @@ class Settings:
     enable_personal_write: bool = False
     enable_admin_write: bool = False
     enable_metadata_tools: bool = False
+    # Fork addition (Transcend): names filtered out of enabled_tool_names() AFTER
+    # the scope flags select them. Lets us keep a scope's write flag on (single
+    # create/update/comment) while withholding the batch/delete tools that share
+    # the same per-GROUP flag. Empty by default → upstream behaviour unchanged.
+    tool_denylist: tuple[str, ...] = ()
     attachment_root: str = ""
     max_retries: int = 3
     retry_base_delay: float = 1.0
@@ -271,6 +276,7 @@ class Settings:
         hide_work_package_fields = hidden_fields.get("work_package", ())
         hide_activity_fields = hidden_fields.get("activity", ())
         hide_custom_fields = _parse_csv(env.get("OPENPROJECT_HIDE_CUSTOM_FIELDS"))
+        tool_denylist = _parse_csv(env.get("OPENPROJECT_TOOL_DENYLIST"))
         enable_work_package_write = _parse_bool(
             env.get("OPENPROJECT_ENABLE_WORK_PACKAGE_WRITE"),
             "OPENPROJECT_ENABLE_WORK_PACKAGE_WRITE",
@@ -417,6 +423,7 @@ class Settings:
             enable_personal_write=enable_personal_write,
             enable_admin_write=enable_admin_write,
             enable_metadata_tools=enable_metadata_tools,
+            tool_denylist=tool_denylist,
             attachment_root=attachment_root,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,

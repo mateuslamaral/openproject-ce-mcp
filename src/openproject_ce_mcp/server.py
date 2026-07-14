@@ -142,6 +142,7 @@ def create_app(
     hosted_http: bool = False,
     host: str | None = None,
     port: int | None = None,
+    transport_security: object | None = None,
 ) -> FastMCP:
     @asynccontextmanager
     async def app_lifespan(_: FastMCP) -> AsyncIterator[AppContext]:
@@ -181,6 +182,10 @@ def create_app(
         fastmcp_kwargs["host"] = host
     if port is not None:
         fastmcp_kwargs["port"] = port
+    if transport_security is not None:
+        # DNS-rebinding / Host-header protection (CVE-2025-66416). Independent of
+        # the network gate (token-only): this only blocks Host/Origin spoofing.
+        fastmcp_kwargs["transport_security"] = transport_security
     mcp = FastMCP("OpenProject CE MCP", **fastmcp_kwargs)
     # serverInfo.version (MCP MUST): FastMCP has no `version` constructor kwarg, so
     # set it on the low-level server. Without this the handshake reports the SDK's
@@ -240,12 +245,31 @@ def _run_http_server() -> None:
     hosted.HOSTED_HTTP = True
     host = env.get("OPENPROJECT_HTTP_HOST", "127.0.0.1")
     port = int((env.get("OPENPROJECT_HTTP_PORT") or "8080").strip())
+
+    # DNS-rebinding / Host-header protection. allowed_hosts MUST include the public
+    # hostname Traefik/Cloudflare forwards (e.g. pmmcp.transcendeducation.dev). We
+    # always also allow loopback (with port) for on-box smoke tests.
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    configured = [h.strip() for h in (env.get("OPENPROJECT_HTTP_ALLOWED_HOSTS") or "").split(",") if h.strip()]
+    allowed_hosts = configured + [
+        f"{host}:{port}", host, "127.0.0.1", f"127.0.0.1:{port}", "localhost", f"localhost:{port}",
+    ]
+    allowed_origins = [f"https://{h}" for h in allowed_hosts] + [f"http://{h}" for h in allowed_hosts]
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
     print(
         f"[INFO] hosted OpenProject MCP (streamable-http) on {host}:{port} — per-request "
-        f"per-user token; baked token absent; admin_write={getattr(settings, 'enable_admin_write', False)}",
+        f"per-user token; baked token absent; admin_write={getattr(settings, 'enable_admin_write', False)}; "
+        f"allowed_hosts={configured or '(loopback only)'}",
         file=sys.stderr,
     )
-    create_app(settings, hosted_http=True, host=host, port=port).run(transport="streamable-http")
+    create_app(
+        settings, hosted_http=True, host=host, port=port, transport_security=transport_security
+    ).run(transport="streamable-http")
 
 
 def _build_parser() -> argparse.ArgumentParser:

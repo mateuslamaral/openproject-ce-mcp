@@ -230,6 +230,12 @@ class Settings:
     # the same per-GROUP flag. Empty by default → upstream behaviour unchanged.
     tool_denylist: tuple[str, ...] = ()
     attachment_root: str = ""
+    # Fork addition (Transcend): how the downstream OpenProject call authenticates.
+    # "apikey" (default) → HTTP Basic apikey:<token> (personal API tokens; the pmmcp
+    # header endpoint). "bearer" → Authorization: Bearer <token> (OAuth2 access tokens;
+    # the claude-connector OAuth origin, whose per-user token is an OP OAuth token, not
+    # an API key). Set via OPENPROJECT_AUTH_SCHEME. Default preserves upstream behaviour.
+    auth_scheme: str = "apikey"
     max_retries: int = 3
     retry_base_delay: float = 1.0
     retry_max_delay: float = 60.0
@@ -257,6 +263,9 @@ class Settings:
         env = environ or os.environ
         base_url = _parse_base_url(env.get("OPENPROJECT_BASE_URL"))
         api_token = _require_non_empty(env.get("OPENPROJECT_API_TOKEN"), "OPENPROJECT_API_TOKEN")
+        auth_scheme = (env.get("OPENPROJECT_AUTH_SCHEME") or "apikey").strip().lower()
+        if auth_scheme not in ("apikey", "bearer"):
+            raise ConfigError("OPENPROJECT_AUTH_SCHEME must be 'apikey' or 'bearer'.")
         read_projects = _parse_csv(env.get("OPENPROJECT_READ_PROJECTS"))
         write_projects = _parse_csv(env.get("OPENPROJECT_WRITE_PROJECTS"))
         tool_groups = _parse_tool_groups(env)
@@ -395,6 +404,7 @@ class Settings:
         return cls(
             base_url=base_url,
             api_token=api_token,
+            auth_scheme=auth_scheme,
             timeout=timeout,
             verify_ssl=verify_ssl,
             default_page_size=default_page_size,

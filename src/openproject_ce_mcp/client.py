@@ -245,7 +245,11 @@ class OpenProjectClient:
             base_url=f"{settings.api_base_url.rstrip('/')}/",
             headers={
                 "Accept": "application/hal+json, application/json",
-                "Authorization": f"Basic {__import__('base64').b64encode(f'apikey:{settings.api_token}'.encode()).decode()}",
+                "Authorization": (
+                    f"Bearer {settings.api_token}"
+                    if getattr(settings, "auth_scheme", "apikey") == "bearer"
+                    else f"Basic {__import__('base64').b64encode(f'apikey:{settings.api_token}'.encode()).decode()}"
+                ),
                 "User-Agent": f"openproject-ce-mcp/{__version__}",
             },
             timeout=httpx.Timeout(settings.timeout),
